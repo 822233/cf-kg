@@ -444,8 +444,8 @@ curl -X POST 'http://127.0.0.1:8787/api/qr?type=std'   # 生成二维码
 **Q：金币脚本报 `11002 请先登录`？**
 平台参数用错（lite 参数）或 token 失效。确认用仓库里的 v3.7 脚本，并重新扫码取号。
 
-**Q：`workers.dev` 打不开？**
-大陆网络常见，不影响后台签到。绑定自定义域名解决。
+**Q：`workers.dev` 打不开 / 报 `error code: 1101`？**
+先绑定自定义域名：**Workers → kgcheckin → Settings → Domains & Routes → Add custom domain**。大陆网络常见打不开；另外偶发 `*.workers.dev` 路由异常（脚本本身正常，同一 Worker 的自定义域名可访问），换自定义域名即可，cron 不受影响。
 
 **Q：fork 后定时任务不跑？**
 Settings → Actions → General → **Enable actions**；fork 仓库 60 天无提交会自动暂停定时，随便提交一次即恢复。

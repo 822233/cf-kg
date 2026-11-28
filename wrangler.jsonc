@@ -7,9 +7,11 @@
   "observability": {
     "enabled": true
   },
-  // 每天北京时间 01:10 = UTC 17:10（前一天）
+  // 两条独立 cron，避免免费版「每次调用 50 子请求」上限被突破：
+  //   10 17 * * * → 北京 01:10 概念版签到
+  //   20 17 * * * → 北京 01:20 豪华 VIP（任务档位多，单独一轮）
   "triggers": {
-    "crons": ["10 17 * * *"]
+    "crons": ["10 17 * * *", "20 17 * * *"]
   },
   // 首次部署前先创建 KV namespace 并把 id 填进来：
   //   npx wrangler kv namespace create KG_KV
