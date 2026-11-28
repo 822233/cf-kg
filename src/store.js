@@ -1,10 +1,20 @@
-// KV 存储层
-const KEY_USERINFO = 'userinfo';
-const KEY_STATE = 'state';
+// KV 存储层 —— 支持两套账号：概念版（概念 VIP）/ 酷狗音乐（豪华 VIP）
+//
+// key 规划（新增 std 时保持老数据零迁移）：
+//   concept: userinfo      / state
+//   std:     userinfo_std  / state_std
+const KEY_MAP = {
+  concept: { users: 'userinfo', state: 'state' },
+  std: { users: 'userinfo_std', state: 'state_std' },
+};
+
+function keys(kind) {
+  return KEY_MAP[kind] || KEY_MAP.concept;
+}
 
 /** 读取账号列表 */
-export async function getUsers(kv) {
-  const raw = await kv.get(KEY_USERINFO);
+export async function getUsers(kv, kind = 'concept') {
+  const raw = await kv.get(keys(kind).users);
   if (!raw) return [];
   try {
     const arr = JSON.parse(raw);
@@ -15,13 +25,13 @@ export async function getUsers(kv) {
 }
 
 /** 写入账号列表 */
-export async function saveUsers(kv, users) {
-  await kv.put(KEY_USERINFO, JSON.stringify(users));
+export async function saveUsers(kv, users, kind = 'concept') {
+  await kv.put(keys(kind).users, JSON.stringify(users));
 }
 
 /** upsert 账号（按 userid 去重） */
-export async function upsertUser(kv, { userid, token, nickname }) {
-  const users = await getUsers(kv);
+export async function upsertUser(kv, { userid, token, nickname }, kind = 'concept') {
+  const users = await getUsers(kv, kind);
   const idx = users.findIndex((u) => String(u.userid) === String(userid));
   if (idx >= 0) {
     // 已存在：更新 token；仅在拿到新昵称时覆盖，避免登录接口异常把昵称清空
@@ -34,22 +44,22 @@ export async function upsertUser(kv, { userid, token, nickname }) {
       addedAt: Date.now(),
     });
   }
-  await saveUsers(kv, users);
+  await saveUsers(kv, users, kind);
   return users;
 }
 
 /** 删除账号（按 userid），返回是否删到了东西 */
-export async function removeUser(kv, userid) {
-  const users = await getUsers(kv);
+export async function removeUser(kv, userid, kind = 'concept') {
+  const users = await getUsers(kv, kind);
   const next = users.filter((u) => String(u.userid) !== String(userid));
   if (next.length === users.length) return false;
-  await saveUsers(kv, next);
+  await saveUsers(kv, next, kind);
   return true;
 }
 
-/** 读取最近一次签到状态 */
-export async function getState(kv) {
-  const raw = await kv.get(KEY_STATE);
+/** 读取最近一次执行状态 */
+export async function getState(kv, kind = 'concept') {
+  const raw = await kv.get(keys(kind).state);
   if (!raw) return null;
   try {
     return JSON.parse(raw);
@@ -58,7 +68,14 @@ export async function getState(kv) {
   }
 }
 
-/** 写入签到状态 */
-export async function saveState(kv, state) {
-  await kv.put(KEY_STATE, JSON.stringify(state));
+/** 写入执行状态 */
+export async function saveState(kv, state, kind = 'concept') {
+  await kv.put(keys(kind).state, JSON.stringify(state));
 }
+
+/** 清空某类账号的状态（账号全删时用） */
+export async function clearState(kv, kind = 'concept') {
+  await kv.delete(keys(kind).state);
+}
+
+export { keys as storeKeys };

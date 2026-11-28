@@ -12,6 +12,8 @@
 | 消耗额度 | CF 免费额度 | 不占 CF 任何额度 |
 
 > 两者**不共享账号数据**：Worker 的账号在你的 KV 里，金币脚本的账号在 `KGGNB` 里。同一个酷狗账号可以两边都加，互不影响（Worker 只做签到，金币脚本只跑金币）。
+>
+> Worker 侧现在支持**两种 VIP**：概念版（听歌 + 广告，`/youth/*`）与酷狗音乐**豪华 VIP**（5 档任务攒 5000 币，`/mstc/musicsymbol/v1`）。两者各自扫码入口、各自账号池、各自 cron，互不影响。
 
 移植自 [develop202/kgcheckin](https://github.com/develop202/kgcheckin)（Actions 版），API 层参考 [MakcRe/KuGouMusicApi](https://github.com/MakcRe/KuGouMusicApi)。
 
@@ -40,9 +42,21 @@
 
 # 一、VIP 签到（Cloudflare Workers）
 
-每天北京时间 **01:10** 自动领取：听歌领 1 天 + 广告领 8 次（每次间隔 30 秒）。
+Worker 里跑两条互相独立的领取逻辑：
 
-**免费计划限制**（已按此设计）：cron 每次 10ms CPU、50 个子请求、15 分钟墙钟。账号间并发固定 3 路，单账号约 15 个子请求，所以约可支持 **3 个账号**。
+| | 概念版 VIP | 豪华 VIP（酷狗音乐） |
+|---|---|---|
+| 每天做什么 | 听歌领 1 天 + 广告领 8 次（每次间隔 30 秒），净得 **2 天** | 做 5 档任务，每档 1000 币，攒 **5000 币** 换 **1 天** |
+| 接口 | `/youth/*`（appid 1005 / clientver 20489） | `/mstc/musicsymbol/v1`（taskid 2238 / gift 3518） |
+| 扫码客户端 | 酷狗概念版 APP | 酷狗音乐 APP |
+| 账号池（KV） | `userinfo` / `state` | `userinfo_std` / `state_std` |
+| 自动执行 | 北京时间 **01:10** | 北京时间 **01:20** |
+
+两条线**必须拆成两个 cron**：免费计划每次 cron 调用有 50 个子请求上限，概念版单号约 15 个请求、豪华 VIP 单号约 7 个请求，混在一起跑会超。
+
+没添加「酷狗音乐」专用账号时，豪华 VIP 会自动**回退复用概念版账号池**（同一个酷狗账号的 token 也能读标准版接口），老账号无需重新扫码；想严格隔离时再用酷狗音乐 APP 扫一次即可。
+
+**免费计划限制**（已按此设计）：cron 每次 10ms CPU、50 个子请求、15 分钟墙钟。概念版账号间并发固定 3 路、单账号约 15 个子请求；豪华 VIP 串行执行、单账号约 7 个子请求（5 次提交 + 2 次查询），每档之间随机等待 4~8 秒。两个 cron 各自独立计算预算。
 
 ## 与原项目的差异
 
@@ -147,33 +161,38 @@ npx wrangler deploy --dry-run --outdir standalone
 ### 每日执行时间
 
 ```jsonc
-// wrangler.jsonc：每天北京时间 01:10 = UTC 17:10（前一天）
-"crons": ["10 17 * * *"]
+// wrangler.jsonc
+"crons": ["10 17 * * *", "20 17 * * *"]
+// 10 17 = 北京 01:10 → 概念版签到
+// 20 17 = 北京 01:20 → 豪华 VIP
 ```
 
 改完重新部署生效。`npx wrangler triggers deploy` 可查看当前远端 cron。
 
 ## 使用
 
-1. 打开 `/login`，用**酷狗音乐 APP** 扫码，二维码有效期 2 分钟
-2. 扫码成功后 token 自动存入 KV，跳到状态页
-3. 点「立即签到」可手动触发，页面实时滚动日志
-4. 每天 01:10 自动执行；状态页展示各账号听歌领取 / 广告领取次数 / VIP 到期时间
-5. 「账号管理」卡片可查看已添加账号（昵称脱敏）并删除，删除后 token 立即从 KV 移除
+1. 打开 `/login`，页面有**两张二维码卡片**：概念版卡片用**酷狗概念版 APP** 扫，酷狗音乐卡片用**酷狗音乐 APP** 扫，二维码有效期 2 分钟
+2. 扫码成功后 token 自动存入对应账号池，跳到状态页
+3. 状态页分「概念版」「豪华 VIP」两个板块；两个「立即领取」按钮各自触发并实时滚动日志
+4. 每天 01:10 领概念 VIP、01:20 领豪华 VIP；豪华 VIP 板块展示今日进度 `x/5`、本次获得金币、订单号
+5. 「账号管理」按板块分开展示（昵称脱敏），删除后 token 立即从对应 KV 移除
 
 ### 接口
 
 | 路径 | 方法 | 说明 |
 |---|---|---|
-| `/` | GET | 状态页 |
-| `/login` | GET | 扫码登录页 |
-| `/api/qr` | POST | 生成二维码，返回 `{key, svg}` |
-| `/api/qr/status?key=` | GET | 轮询扫码状态（0 过期 / 1 未扫 / 2 待确认 / 4 成功） |
-| `/api/checkin` | POST | 手动签到，流式返回日志 |
-| `/api/state` | GET | 最近一次签到结果 JSON |
-| `/api/accounts` | GET | 账号列表（脱敏，不含 token） |
-| `/api/accounts` | DELETE | 删除账号，body `{"id": "<列表返回的 id>"}` |
+| `/` | GET | 状态页（双板块） |
+| `/login` | GET | 双扫码登录页 |
+| `/api/qr?type=concept\|std` | POST | 生成二维码，返回 `{key, svg, type}` |
+| `/api/qr/status?key=&type=` | GET | 轮询扫码状态（0 过期 / 1 未扫 / 2 待确认 / 4 成功） |
+| `/api/checkin?type=concept\|std` | POST | 手动签到 / 领取，流式返回日志 |
+| `/api/state?type=concept\|std` | GET | 最近一次执行结果 JSON |
+| `/api/accounts?type=concept\|std` | GET | 账号列表（脱敏，不含 token） |
+| `/api/accounts?type=concept\|std` | DELETE | 删除账号，body `{"id": "<列表返回的 id>"}` |
+| `/api/svip/status` | GET | 只读查询豪华 VIP 进度（不产生领取动作） |
 | `/probe` | GET | `node:crypto` 可用性探针（md5 / aes / rsa） |
+
+> `type` 省略时默认 `concept`。二维码记录里会写入归属类型，用错 APP 扫另一张卡会提示「类型不匹配」，避免串号。
 
 ---
 
@@ -310,15 +329,17 @@ python scripts/kglogin.py --remark 小号  # 自定义备注
 
 ```text
 src/
-├── index.js            # 入口：HTTP 路由 + scheduled
-├── checkin.js          # 签到主流程（验 token → 周日刷新 → 听歌 → 8×广告 → 查到期）
-├── store.js            # KV 读写（userinfo / state）
-├── pages.js            # 状态页 + 扫码登录页
+├── index.js            # 入口：HTTP 路由 + scheduled（双 cron 分流）
+├── checkin.js          # 概念版签到（验 token → 周日刷新 → 听歌 → 8×广告 → 查到期）
+├── svip.js             # 豪华 VIP 编排（查进度 → 5 档提交 → 复查 → 兑换 → 拿订单号）
+├── store.js            # KV 读写（concept / std 两套账号池）
+├── pages.js            # 状态页（双板块）+ 扫码登录页（双卡片）
 ├── qr-render.js        # 二维码 → SVG
 └── kugou/
     ├── config.js       # 平台参数（appid / 签名盐 / RSA 公钥 / AES key）
     ├── crypto.js       # md5 / aes-256-cbc / rsa-no-padding（node:crypto）
     ├── helper.js       # web / android 签名算法
+    ├── svip.js         # 豪华 VIP 接口（task/info、gift/detail、task/submit、gift/excharge）
     ├── request.js      # fetch 请求层（签名、默认参数、错误语义）
     └── endpoints.js    # 酷狗接口封装
 standalone/
@@ -356,9 +377,28 @@ wrangler.jsonc          # Worker 部署配置（KV 绑定 / cron / 兼容标志�
 - `11002` = 未登录（token 失效，或平台参数用错）
 - 周日刷新 token 后写回 KV
 
+### 豪华 VIP 领取（`src/kugou/svip.js`）
+
+从 EchoMusicNext 插件 `std-vip-gift` 提取，接口在 `https://gateway.kugou.com/mstc/musicsymbol/v1`：
+
+| 接口 | 作用 | 签名 |
+|---|---|---|
+| `GET /task/info?taskid=2238&source=5` | 今日进度、单档金币、礼品 id、兑换状态 | web 盐，`clienttime` 毫秒 |
+| `GET /gift/detail?gift_id=3518` | 需要多少币、周/日/账号上限、兑换间隔 | android 盐，`clienttime` 秒 |
+| `POST /task/submit` | 完成一档，`show_coins=1000`，带 `ticket` | android 盐 |
+| `POST /gift/excharge` | 用攒够的币兑换 1 天豪华 VIP | web 盐 |
+
+- 5 档 × 1000 币 = 5000 币换 1 天；每档之间随机等 4~8 秒，兑换前再等 2.5~7 秒
+- 设备参数与插件一致：`uuid=userid`、`mid=十进制(md5(userid))`、`dfid=-`，`task/submit` 的 `ticket = md5(userid + 2238 + 秒 + "t6us8yan^mEtWj7P")`
+- `61016` = 今日已领（按「已领取过」处理，不报错）
+- `11005` = 无领取资格；`11002` = token 失效，会自动走 `/v5/login_by_token` 刷新一次并写回 KV
+
 ### 免费计划子请求预算
 
-单账号约 15 个子请求：验 token 1 + 听歌 1 + 广告 8 + VIP 查询 1 + 杂项。并发固定 3 路，账号数超过 3 时排队，避免触发 50 次上限。
+- 概念版：单账号约 15 个子请求（验 token 1 + 听歌 1 + 广告 8 + VIP 查询 1 + 杂项），并发固定 3 路
+- 豪华 VIP：单账号约 7 个子请求（task/info 2 + gift/detail 2 + submit ≤5 + exchange 1），串行执行
+
+两条线分属两个 cron，各自不超过 50 次上限；账号多时按 3 个/轮排队。
 
 ---
 
@@ -366,7 +406,7 @@ wrangler.jsonc          # Worker 部署配置（KV 绑定 / cron / 兼容标志�
 
 ```bash
 npm run dev        # http://127.0.0.1:8787
-curl -X POST http://127.0.0.1:8787/api/qr   # 生成二维码
+curl -X POST 'http://127.0.0.1:8787/api/qr?type=std'   # 生成二维码
 ```
 
 本地 KV 数据在 `.wrangler/state/`，已被 gitignore。
@@ -376,6 +416,18 @@ curl -X POST http://127.0.0.1:8787/api/qr   # 生成二维码
 ---
 
 # 七、常见问题
+
+**Q：为什么 `/login` 要扫两次码？**
+概念版 VIP 和豪华 VIP 在两个不同客户端里，Worker 用两套账号池分别记录（`userinfo` / `userinfo_std`），互不干扰：概念版卡片用【酷狗概念版 APP】扫，豪华 VIP 卡片用【酷狗音乐 APP】扫。扫错卡片会提示「类型不匹配」，重新生成即可。
+
+**Q：不扫「酷狗音乐」那张卡，豪华 VIP 还能领吗？**
+能。`userinfo_std` 为空时会自动回退到概念版账号池（同一个酷狗账号的 token 也能读标准版接口）。状态页会标注「回退概念版账号池」；想两套完全隔离时，再用酷狗音乐 APP 扫一次即可切换。
+
+**Q：豪华 VIP 进度卡在 `x/5` / 显示「未达标」？**
+5 档任务每档 1000 币，攒满 5000 币才兑换 1 天。中途失败会保留已完成的档位，第二天接着做；「跳过」通常是周上限、账号上限或兑换间隔未到，日志里会写明原因。
+
+**Q：同一个酷狗账号概念版和豪华 VIP 都加，会冲突吗？**
+不会。两边是不同 KV key、不同 cron、不同接口；同一个账号也可以既签到又领豪华 VIP。
 
 **Q：Summary 里没有二维码 / 日志里没有直链？**
 看「发布二维码图片」这一步是否成功。失败通常是 `permissions: contents: write` 被改掉，或仓库禁用了 Actions 写权限（Settings → Actions → General → Workflow permissions 选 Read and write）。
