@@ -162,9 +162,11 @@ npx wrangler deploy --dry-run --outdir standalone
 
 ```jsonc
 // wrangler.jsonc
-"crons": ["10 17 * * *", "20 17 * * *"]
-// 10 17 = 北京 01:10 → 概念版签到
-// 20 17 = 北京 01:20 → 豪华 VIP
+"crons": ["10 17 * * *", "20 17 * * *", "40 18 * * *", "*/10 * * * *"]
+// 10 17  = 北京 01:10 → 概念版签到
+// 20 17  = 北京 01:20 → 豪华 VIP 5 档 + 金币批次 A
+// 40 18  = 北京 02:40 → 金币批次 B + 兑换
+// */10   = 每 10 分钟 → 宝箱 1105 + 餐补 1108（到点才领）
 ```
 
 改完重新部署生效。`npx wrangler triggers deploy` 可查看当前远端 cron。
@@ -175,7 +177,8 @@ npx wrangler deploy --dry-run --outdir standalone
 2. 扫码成功后 token 自动存入对应账号池，跳到状态页
 3. 状态页分「概念版」「豪华 VIP」两个板块；两个「立即领取」按钮各自触发并实时滚动日志
 4. 每天 01:10 领概念 VIP、01:20 领豪华 VIP；豪华 VIP 板块展示今日进度 `x/5`、本次获得金币、订单号
-5. 「账号管理」按板块分开展示（昵称脱敏），删除后 token 立即从对应 KV 移除
+5. 状态页「金币任务」面板展示今日收益、账户余额、今日兑换天数、宝箱/餐补次数；每天 02:40 批量刷币后自动兑换 2 天豪华 VIP
+6. 「账号管理」按板块分开展示（昵称脱敏），删除后 token 立即从对应 KV 移除
 
 ### 接口
 
@@ -190,6 +193,7 @@ npx wrangler deploy --dry-run --outdir standalone
 | `/api/accounts?type=concept\|std` | GET | 账号列表（脱敏，不含 token） |
 | `/api/accounts?type=concept\|std` | DELETE | 删除账号，body `{"id": "<列表返回的 id>"}` |
 | `/api/svip/status` | GET | 只读查询豪华 VIP 进度（不产生领取动作） |
+| `/api/coin/status` | GET | 只读查询金币余额、今日收益、兑换天数 |
 | `/probe` | GET | `node:crypto` 可用性探针（md5 / aes / rsa） |
 
 > `type` 省略时默认 `concept`。二维码记录里会写入归属类型，用错 APP 扫另一张卡会提示「类型不匹配」，避免串号。
@@ -393,12 +397,34 @@ wrangler.jsonc          # Worker 部署配置（KV 绑定 / cron / 兼容标志�
 - `61016` = 今日已领（按「已领取过」处理，不报错）
 - `11005` = 无领取资格；`11002` = token 失效，会自动走 `/v5/login_by_token` 刷新一次并写回 KV
 
+### 金币任务（`src/kugou/coin.js` + `src/coin.js`）
+
+Worker 内置版金币任务，和豪华 VIP 共用网关与签名（`request()`）：
+
+| 接口 | 作用 |
+|---|---|
+| `POST /task/submit` | 领任务奖励（必须带完整 body + `ticket`） |
+| `POST /task/signon` | 金币签到，body `{"code":"YYYYMMDD"}`，7 日阶梯 100→450 |
+| `GET /task/info?taskid=` | 单任务进度：宝箱冷却、餐补时段、已领次数 |
+| `GET /user/info` | 金币余额 / 总收益 |
+| `POST /lottery/exchange` | 看广告换 1 次抽奖（`{"way":"ad"}`） |
+| `POST /gift/excharge` | 兑换豪华 VIP |
+
+- `task/submit` 完整 body：`{taskid,show_coins,show_miles,user_label,is_vip,extra,framework,appver:1069,ticket}`；只传 `taskid` 会返回 `50054`
+- `ticket = md5(userid + taskid + 秒级时间 + "t6us8yan^mEtWj7P")`
+- 餐补 1108 额外传 `meal_id`（早 1 / 午 2 / 晚 3 / 宵夜 4），服务端 `state=0` 即可领
+- 自动任务：签到、看视频 9（≤24 次）、应用推广 45、新人 1109、抽奖 1107、宝箱 1105（每 10 分钟）、餐补 1108、浏览类各 1 次
+- 遇到 `50003` / `50053` / `50048` / `50054` / `11005` 视为当日上限并停手；其它异常只停本轮，下一轮重试
+- 兑换阶梯：`3518`（5000 币/天）→ `3422`（10000）→ `3458`（10000）→ `3408`（10000），每天兑满 2 天即止，`61016` 顺延下一个礼品
+- 进度存 KV `coin_state` / `coin_state_std`，跨天自动重置；每日约 2 万币，兑换后余币留存
+
 ### 免费计划子请求预算
 
 - 概念版：单账号约 15 个子请求（验 token 1 + 听歌 1 + 广告 8 + VIP 查询 1 + 杂项），并发固定 3 路
-- 豪华 VIP：单账号约 7 个子请求（task/info 2 + gift/detail 2 + submit ≤5 + exchange 1），串行执行
+- 豪华 VIP：单账号约 8 个子请求（task/info 1 + gift/detail 1 + submit ≤5 + exchange 1）
+- 金币任务：与豪华 VIP 同一轮时共享预算（`46 - 9×账号数`），刷币预留 8 个给兑换；批次 B / 宝箱单独一轮，各自不超过 50 次上限
 
-两条线分属两个 cron，各自不超过 50 次上限；账号多时按 3 个/轮排队。
+四条 cron 各自独立，账号多时按顺序执行，预算用尽会提前收工并写回 KV，下一轮继续。
 
 ---
 

@@ -3,6 +3,7 @@
 //   酷狗音乐：/mstc/musicsymbol/v1 豪华 VIP（5 档任务 + 5000 币兑换 1 天）
 import { runCheckin, beijingDate } from './checkin.js';
 import { runSvip, svipQuery } from './svip.js';
+import { runCoinFarm, runChest, runExchange, ensureCoinDay, makeBudget, coinQuery } from './coin.js';
 import {
   getUsers,
   upsertUser,
@@ -10,6 +11,8 @@ import {
   getState,
   saveState,
   clearState,
+  getCoinState,
+  saveCoinState,
 } from './store.js';
 import { statusPage, loginPage } from './pages.js';
 import { qrKey, qrCheck, userDetail } from './kugou/endpoints.js';
@@ -17,17 +20,22 @@ import { cryptoMd5, cryptoAesEncrypt, cryptoAesDecrypt, cryptoRSAEncrypt } from 
 
 const QR_TTL = 120; // 二维码有效期（秒）
 
-// 定时任务
+// 定时任务（免费版最多 5 条 cron，每次调用最多 50 个子请求，所以拆成 4 段）
 const CRON_CONCEPT = '10 17 * * *'; // 北京 01:10 —— 概念 VIP
-const CRON_SVIP = '20 17 * * *'; // 北京 01:20 —— 豪华 VIP（独立一轮，避免 50 子请求上限）
+const CRON_SVIP = '20 17 * * *'; // 北京 01:20 —— 豪华 VIP 5 档 + 金币批次 A
+const CRON_COIN = '40 18 * * *'; // 北京 02:40 —— 金币批次 B + 兑换
+const CRON_CHEST = '*/10 * * * *'; // 每 10 分钟 —— 宝箱 + 餐补
 
 export default {
   /**
    * 定时任务 —— 按 cron 表达式分流
    */
   async scheduled(event, env, ctx) {
-    const kind = event.cron === CRON_SVIP ? 'std' : 'concept';
-    ctx.waitUntil(runScheduled(env, kind));
+    const cron = event.cron;
+    if (cron === CRON_SVIP) return ctx.waitUntil(runStdDaily(env));
+    if (cron === CRON_COIN) return ctx.waitUntil(runCoinBatchB(env));
+    if (cron === CRON_CHEST) return ctx.waitUntil(runChestCron(env));
+    return ctx.waitUntil(runScheduled(env, 'concept'));
   },
 
   /**
@@ -60,6 +68,8 @@ export default {
           return json({ ok: false, error: 'method not allowed' }, 405);
         case '/api/svip/status':
           return handleSvipStatus(env);
+        case '/api/coin/status':
+          return handleCoinStatus(env);
         case '/probe':
           return json(runProbe());
         default:
@@ -75,8 +85,9 @@ export default {
 /* ─────────────── 定时任务 ─────────────── */
 
 async function runScheduled(env, kind) {
-  const listKind = await resolveListKind(env, kind);
-  const users = await getUsers(env.KG_KV, listKind);
+  if (kind === 'std') return runStdDaily(env);
+
+  const users = await getUsers(env.KG_KV, 'concept');
   if (users.length === 0) {
     console.log(`[${kind}] no accounts configured, skip`);
     return;
@@ -87,31 +98,6 @@ async function runScheduled(env, kind) {
     logs.push(m);
     console.log(m);
   };
-
-  if (kind === 'std') {
-    const report = await runSvip(users, push);
-    if (report.needRefresh) {
-      await env.KG_KV.put(
-        listKind === 'std' ? 'userinfo_std' : 'userinfo',
-        JSON.stringify(report.refreshedUsers)
-      );
-      push('token 已刷新并写回存储');
-    }
-    await saveState(
-      env.KG_KV,
-      {
-        date: report.date,
-        results: report.results,
-        summary: report.summary,
-        logs,
-        finishedAt: Date.now(),
-        trigger: 'cron',
-        source: listKind,
-      },
-      'std'
-    );
-    return;
-  }
 
   const report = await runCheckin(users, push);
   if (report.needRefresh) {
@@ -128,6 +114,133 @@ async function runScheduled(env, kind) {
   });
 }
 
+/* ─────────────── 豪华 VIP + 金币（酷狗音乐） ─────────────── */
+
+function logger() {
+  const logs = [];
+  const push = (m) => {
+    logs.push(m);
+    console.log(m);
+  };
+  return { logs, push };
+}
+
+/** 01:20：豪华 VIP 5 档任务（含 3518 兑换）+ 金币批次 A + 首次兑换 */
+async function runStdDaily(env) {
+  const listKind = await resolveListKind(env, 'std');
+  const users = await getUsers(env.KG_KV, listKind);
+  if (users.length === 0) {
+    console.log('[std] no accounts configured, skip');
+    return;
+  }
+
+  const date = beijingDate();
+  const { logs, push } = logger();
+  const coinState = ensureCoinDay(await getCoinState(env.KG_KV, listKind), date);
+
+  // 1) 豪华 VIP：5 档任务攒 5000 币，能兑 3518（每周 1 次）就兑 1 天
+  const report = await runSvip(users, push);
+  if (report.needRefresh) {
+    await env.KG_KV.put(listKind === 'std' ? 'userinfo_std' : 'userinfo', JSON.stringify(report.refreshedUsers));
+    push('token 已刷新并写回存储');
+  }
+
+  // 记录本轮真正兑换成功的天数（"已领取" 才算，61016 的"已领取过"不算今天）
+  const svipDays = {};
+  users.forEach((u, i) => {
+    if (report.results[i]?.status === '已领取') svipDays[String(u.userid)] = 1;
+  });
+
+  // 2) 金币批次 A（签到 / 看视频 / 新人任务）
+  // 预算共享：本函数里 svip 已用掉约 9 个/账号，金币和兑换共用剩下的
+  const budget = makeBudget(Math.max(14, 46 - users.length * 9));
+  const farm = await runCoinFarm(users, push, {
+    batch: 'a',
+    state: coinState,
+    date,
+    budget,
+    reserve: 8,
+  });
+
+  // 3) 先尝试兑换一次（余额够就兑，不够留到 02:40 之后补）
+  const exchange = await runExchange(users, push, {
+    state: coinState,
+    date,
+    targetDays: 2,
+    svipDays,
+    budget,
+  });
+
+  await saveState(
+    env.KG_KV,
+    {
+      date: report.date,
+      results: report.results,
+      summary: report.summary,
+      coin: { coins: farm.coins, accounts: farm.accounts },
+      exchange: { days: exchange.days, coinsSpent: exchange.coinsSpent, orders: exchange.orders },
+      logs,
+      finishedAt: Date.now(),
+      trigger: 'cron',
+      source: listKind,
+    },
+    'std'
+  );
+  await saveCoinState(env.KG_KV, coinState, listKind);
+  push(`[汇总] 金币批次A +${farm.coins}，兑换 ${exchange.days} 天（-${exchange.coinsSpent} 币）`);
+}
+
+/** 02:40：金币批次 B + 再次尝试兑换 */
+async function runCoinBatchB(env) {
+  const listKind = await resolveListKind(env, 'std');
+  const users = await getUsers(env.KG_KV, listKind);
+  if (users.length === 0) return;
+
+  const date = beijingDate();
+  const { push } = logger();
+  const coinState = ensureCoinDay(await getCoinState(env.KG_KV, listKind), date);
+
+  const budget = makeBudget(46);
+  const farm = await runCoinFarm(users, push, { batch: 'b', state: coinState, date, budget, reserve: 8 });
+  const exchange = await runExchange(users, push, {
+    state: coinState,
+    date,
+    targetDays: 2,
+    budget,
+  });
+
+  await saveCoinState(env.KG_KV, coinState, listKind);
+  push(`[汇总] 金币批次B +${farm.coins}，本轮兑换 ${exchange.days} 天（-${exchange.coinsSpent} 币）`);
+}
+
+/** 每 10 分钟：宝箱 1105 + 餐补 1108（+ 白天补兑） */
+async function runChestCron(env) {
+  const listKind = await resolveListKind(env, 'std');
+  const users = await getUsers(env.KG_KV, listKind);
+  if (users.length === 0) return;
+
+  const date = beijingDate();
+  const { push } = logger();
+  const coinState = ensureCoinDay(await getCoinState(env.KG_KV, listKind), date);
+
+  const budget = makeBudget(44);
+  const chest = await runChest(users, push, { state: coinState, date, budget });
+
+  // 白天余额够了就补兑，直到每天 2 天
+  const hour = Number(new Date(Date.now() + 8 * 3600 * 1000).getUTCHours());
+  if (hour >= 2 && budget.left >= 3) {
+    await runExchange(users, push, {
+      state: coinState,
+      date,
+      targetDays: 2,
+      budget,
+    });
+  }
+
+  await saveCoinState(env.KG_KV, coinState, listKind);
+  if (chest.chest || chest.meals) push(`[汇总] 宝箱 +${chest.chest}，餐补 +${chest.meals}`);
+}
+
 /**
  * 豪华 VIP 的账号来源：
  *   1. 优先用「酷狗音乐」扫码的独立账号池
@@ -142,20 +255,46 @@ async function resolveListKind(env, kind) {
 /* ─────────────── 状态页 ─────────────── */
 
 async function renderStatus(env) {
-  const [conceptState, stdState, conceptAccounts, stdOwnAccounts] = await Promise.all([
-    getState(env.KG_KV, 'concept'),
-    getState(env.KG_KV, 'std'),
-    buildAccounts(env, 'concept'),
-    buildAccounts(env, 'std'),
-  ]);
+  const [conceptState, stdState, conceptAccounts, stdOwnAccounts, conceptUsers, stdUsers, conceptCoinState, stdCoinState] =
+    await Promise.all([
+      getState(env.KG_KV, 'concept'),
+      getState(env.KG_KV, 'std'),
+      buildAccounts(env, 'concept'),
+      buildAccounts(env, 'std'),
+      getUsers(env.KG_KV, 'concept'),
+      getUsers(env.KG_KV, 'std'),
+      getCoinState(env.KG_KV, 'concept'),
+      getCoinState(env.KG_KV, 'std'),
+    ]);
   // 没有「酷狗音乐」专用账号时，实际执行会回退到概念版账号池，页面也按回退展示
   const stdFallback = stdOwnAccounts.length === 0 && conceptAccounts.length > 0;
+  const coinUsers = stdFallback ? conceptUsers : stdUsers;
+  const coinState = stdFallback ? conceptCoinState : stdCoinState;
   return statusPage({
     conceptState,
     stdState,
     conceptAccounts,
     stdAccounts: stdFallback ? conceptAccounts : stdOwnAccounts,
     stdFallback,
+    coinRows: buildCoinRows(coinUsers, coinState),
+    coinState,
+  });
+}
+
+/** 金币面板的一行（只输出脱敏昵称，不暴露 userid） */
+function buildCoinRows(users, coinState) {
+  return users.map((u) => {
+    const st = coinState?.users?.[String(u.userid)] || {};
+    const ex = st.exchange || {};
+    return {
+      nickname: u.nickname ? maskDisplayName(u.nickname) : maskIdentifier(u.userid),
+      coins: Number(st.coins || 0),
+      balance: st.balance == null ? null : Number(st.balance),
+      days: Number(ex.days || 0),
+      chest: Number(st.chest || 0),
+      meals: Array.isArray(st.meals) ? st.meals.length : 0,
+      order: (ex.orders || []).slice(-1)[0] || '',
+    };
   });
 }
 
@@ -363,6 +502,30 @@ async function handleSvipStatus(env) {
   return json({ ok: true, source: listKind, count: results.length, results });
 }
 
+/* ─────────────── 只读：金币余额 / 今日进度 ─────────────── */
+
+async function handleCoinStatus(env) {
+  const listKind = await resolveListKind(env, 'std');
+  const users = await getUsers(env.KG_KV, listKind);
+  const date = beijingDate();
+  const state = ensureCoinDay(await getCoinState(env.KG_KV, listKind), date);
+  const results = [];
+
+  for (const u of users) {
+    try {
+      results.push(await coinQuery(u, state));
+    } catch (e) {
+      results.push({
+        nickname: u.nickname ? maskDisplayName(u.nickname) : maskIdentifier(u.userid),
+        ok: false,
+        error: e?.body?.msg || e?.message || String(e),
+      });
+    }
+  }
+
+  return json({ ok: true, source: listKind, date, count: results.length, results });
+}
+
 /* ─────────────── 手动执行（流式输出） ─────────────── */
 
 async function handleManualCheckin(request, env, type) {
@@ -381,6 +544,8 @@ async function handleManualCheckin(request, env, type) {
   const task = async () => {
     try {
       if (type === 'std') {
+        const date = beijingDate();
+        const coinState = ensureCoinDay(await getCoinState(env.KG_KV, listKind), date);
         const report = await runSvip(users, (m) => write(`${m}\n`));
         if (report.needRefresh) {
           await env.KG_KV.put(
@@ -389,12 +554,39 @@ async function handleManualCheckin(request, env, type) {
           );
           write('token 已刷新并写回存储\n');
         }
+
+        const svipDays = {};
+        users.forEach((u, i) => {
+          if (report.results[i]?.status === '已领取') svipDays[String(u.userid)] = 1;
+        });
+
+        write('\n--- 金币批次 A ---\n');
+        const manualBudget = makeBudget(Math.max(14, 46 - users.length * 9));
+        const farm = await runCoinFarm(users, (m) => write(`${m}\n`), {
+          batch: 'a',
+          state: coinState,
+          date,
+          budget: manualBudget,
+          reserve: 8,
+        });
+
+        write('\n--- 兑换豪华 VIP ---\n');
+        const exchange = await runExchange(users, (m) => write(`${m}\n`), {
+          state: coinState,
+          date,
+          targetDays: 2,
+          svipDays,
+          budget: manualBudget,
+        });
+
         await saveState(
           env.KG_KV,
           {
             date: report.date,
             results: report.results,
             summary: report.summary,
+            coin: { coins: farm.coins, accounts: farm.accounts },
+            exchange: { days: exchange.days, coinsSpent: exchange.coinsSpent, orders: exchange.orders },
             logs: [],
             finishedAt: Date.now(),
             trigger: 'manual',
@@ -402,7 +594,11 @@ async function handleManualCheckin(request, env, type) {
           },
           'std'
         );
-        write(`\n=== 完成：已领取 ${report.summary.claimed} / 已领过 ${report.summary.success - report.summary.claimed} / 失败 ${report.summary.fail} ===\n`);
+        await saveCoinState(env.KG_KV, coinState, listKind);
+        write(
+          `\n=== 完成：VIP 已领取 ${report.summary.claimed} / 已领过 ${report.summary.success - report.summary.claimed} / 失败 ${report.summary.fail}` +
+            `，金币 +${farm.coins}，兑换 ${exchange.days} 天 ===\n`
+        );
         return;
       }
 

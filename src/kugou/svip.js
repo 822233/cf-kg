@@ -30,20 +30,22 @@ export const SVIP_TASKID = 2238;
 export const SVIP_GIFT_ID = 3518;
 
 // task/submit 的 ticket 盐（插件里 $n）
-const TICKET_SALT = 't6us8yan^mEtWj7P';
+export const TICKET_SALT = 't6us8yan^mEtWj7P';
 
 const UA_WEB =
   'Android16-AndroidPhone-20909-130-0-HippyWebFragment#661004247/958959317/528178838/350369493/939954335-mobileCallProtocol-wifi';
 const UA_POST =
   'Android16-AndroidPhone-20909-130-0-HippyWebFragment#661004247/958959317/528178838/350369493/939954335-MusicalNoteProtocol-wifi';
 
-// 走 web 盐的路径（插件里的 Zn）
+// 走 web 盐的路径（插件里的 Zn，另加实测可用的 /user/info、/lottery/info）
 const WEB_PATHS = new Set([
   '/system/infos',
   '/task/sign_state',
   '/system/extra_tasks',
   '/task/info',
   '/gift/excharge',
+  '/user/info',
+  '/lottery/info',
 ]);
 
 // 使用 MusicalNoteProtocol UA 的路径（插件里的 er）
@@ -118,8 +120,10 @@ function signAndroid(params, rawBody) {
 
 /**
  * 统一请求：按路径决定盐 / 额外参数 / UA / clienttime 精度
+ *
+ * 金币任务模块（./coin.js）也复用这个函数，所以导出。
  */
-async function request(user, device, path, { params = {}, body, ts } = {}) {
+export async function request(user, device, path, { params = {}, body, ts } = {}) {
   const web = WEB_PATHS.has(path);
   const clienttime = ts != null ? ts : web ? webTime() : androidTime();
 

@@ -26,6 +26,8 @@ export function statusPage({
   conceptAccounts,
   stdAccounts,
   stdFallback = false,
+  coinRows = [],
+  coinState = null,
 }) {
   const conceptRows = (conceptState?.results || [])
     .map(
@@ -86,6 +88,22 @@ export function statusPage({
     )
     .join('');
 
+  const coinRowsHtml = (coinRows || [])
+    .map(
+      (r) => `<tr>
+        <td>${escapeHtml(r.nickname)}</td>
+        <td style="color:#3fb950">${r.coins ? `+${escapeHtml(r.coins)}` : '—'}</td>
+        <td>${r.balance == null ? '—' : escapeHtml(r.balance)}</td>
+        <td>${escapeHtml(`${r.days || 0}/2 天`)}</td>
+        <td>${escapeHtml(`宝箱 ${r.chest || 0} · 餐补 ${r.meals || 0}`)}</td>
+        <td>${escapeHtml(r.order || '—')}</td>
+      </tr>`
+    )
+    .join('');
+
+  const coinTotal = (coinRows || []).reduce((sum, r) => sum + (r.coins || 0), 0);
+  const coinBalance = (coinRows || []).reduce((sum, r) => sum + (r.balance || 0), 0);
+
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -129,7 +147,7 @@ tr.removing{opacity:.4}
 <body>
 <div class="container">
   <h1>🎵 酷狗自动领取</h1>
-  <p class="sub">北京时间 01:10 自动领概念 VIP · 01:20 自动领豪华 VIP（Cloudflare Workers）</p>
+  <p class="sub">北京时间 01:10 领概念 VIP · 01:20 领豪华 VIP + 金币任务 · 02:40 批量刷币 · 每日兑 2 天豪华 VIP</p>
 
   ${
     conceptEmpty && stdEmpty
@@ -211,11 +229,33 @@ tr.removing{opacity:.4}
     }
   </div>
 
+  <!-- ── 金币任务 ── -->
+  <div class="card">
+    <h2>金币任务 <span class="tag std">刷币</span>
+      <span style="color:#8b949e;font-weight:400;font-size:13px">02:40 批量刷 · 每 10 分钟宝箱/餐补 · 每日兑 2 天豪华 VIP</span>
+    </h2>
+    ${
+      (coinRows || []).length === 0
+        ? `<p style="color:#8b949e;font-size:13px">暂无账号，添加酷狗音乐账号后自动开始刷币。</p>`
+        : `<div class="meta">
+             <span>日期: <b>${escapeHtml(coinState?.date || '—')}</b></span>
+             <span>今日收益: <b style="color:#3fb950">+${coinTotal}</b></span>
+             <span>账户余额: <b>${coinBalance}</b></span>
+             <span>≈ <b>${(coinBalance / 10000).toFixed(2)}</b> 元</span>
+           </div>
+           <table>
+             <tr><th>账号</th><th>今日收益</th><th>余额</th><th>今日兑换</th><th>宝箱 / 餐补</th><th>最近订单</th></tr>
+             ${coinRowsHtml}
+           </table>
+           <p class="hint">自动刷：看视频 9 · 应用推广 45 · 新人 1109 · 抽奖 1107 · 宝箱 1105 · 餐补 1108 · 签到 · 浏览类；遇到任务上限自动停手。每日先兑 3518（5000 币），再兑 3422 / 3408（各 10000 币），够 2 天即止。</p>`
+    }
+  </div>
+
   <div class="card">
     <h2>操作</h2>
     <div class="row">
       <button data-run="concept" ${conceptEmpty ? 'disabled' : ''}>立即签到（概念版）</button>
-      <button class="std" data-run="std" ${stdEmpty && conceptEmpty ? 'disabled' : ''}>立即领取（豪华 VIP）</button>
+      <button class="std" data-run="std" ${stdEmpty && conceptEmpty ? 'disabled' : ''}>立即领取（豪华 VIP + 金币）</button>
       <a href="/login"><button class="secondary">扫码登录 / 添加账号</button></a>
       <button class="secondary" id="refreshBtn">刷新状态</button>
     </div>

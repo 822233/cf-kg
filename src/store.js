@@ -4,8 +4,8 @@
 //   concept: userinfo      / state
 //   std:     userinfo_std  / state_std
 const KEY_MAP = {
-  concept: { users: 'userinfo', state: 'state' },
-  std: { users: 'userinfo_std', state: 'state_std' },
+  concept: { users: 'userinfo', state: 'state', coin: 'coin_state' },
+  std: { users: 'userinfo_std', state: 'state_std', coin: 'coin_state_std' },
 };
 
 function keys(kind) {
@@ -76,6 +76,23 @@ export async function saveState(kv, state, kind = 'concept') {
 /** 清空某类账号的状态（账号全删时用） */
 export async function clearState(kv, kind = 'concept') {
   await kv.delete(keys(kind).state);
+  await kv.delete(keys(kind).coin);
+}
+
+/** 读取金币任务进度（当日） */
+export async function getCoinState(kv, kind = 'concept') {
+  const raw = await kv.get(keys(kind).coin);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** 写入金币任务进度（当日） */
+export async function saveCoinState(kv, state, kind = 'concept') {
+  await kv.put(keys(kind).coin, JSON.stringify(state));
 }
 
 export { keys as storeKeys };
